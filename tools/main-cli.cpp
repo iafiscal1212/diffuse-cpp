@@ -23,6 +23,7 @@ static void print_usage(const char * prog) {
     fprintf(stderr, "  --entropy-threshold F  Entropy threshold for entropy_exit (default: 1.5)\n");
     fprintf(stderr, "  --cache-refresh INT   Force full forward every N steps (default: 0 = never)\n");
     fprintf(stderr, "  --cache-keep-active INT  Keep recently-changed positions active N extra steps (default: 0)\n");
+    fprintf(stderr, "  --trace-steps  Print generated token IDs after every diffusion step\n");
     fprintf(stderr, "\nNote: Tokenization is currently external. Use --tokens to pass\n");
     fprintf(stderr, "      pre-tokenized input as comma-separated IDs.\n");
     fprintf(stderr, "  --tokens IDs  Comma-separated token IDs (bypasses prompt)\n");
@@ -55,6 +56,7 @@ int main(int argc, char ** argv) {
     bool use_cache = true;
     int cache_refresh = 0;
     int cache_keep_active = 0;
+    bool trace_steps = false;
     bool list_devices = false;
 
     for (int i = 1; i < argc; i++) {
@@ -95,6 +97,8 @@ int main(int argc, char ** argv) {
             cache_refresh = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--cache-keep-active") == 0 && i + 1 < argc) {
             cache_keep_active = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--trace-steps") == 0) {
+            trace_steps = true;
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             print_usage(argv[0]);
             return 0;
@@ -167,9 +171,21 @@ int main(int argc, char ** argv) {
     // Generate
     fprintf(stderr, "Generating %d tokens with %d diffusion steps...\n", n_generate, n_steps);
 
+    const size_t prompt_length = input_tokens.size();
     auto result = diffuse_generate(ctx, input_tokens, n_generate, sparams,
-        [](int step, int total, const std::vector<int32_t> &) {
+        [trace_steps, prompt_length](
+                int step, int total, const std::vector<int32_t> & tokens) {
             fprintf(stderr, "\r  step %d/%d", step, total);
+            if (trace_steps) {
+                fprintf(stderr, "\n  trace step %d: ", step);
+                for (size_t i = prompt_length; i < tokens.size(); ++i) {
+                    if (i > prompt_length) {
+                        fputc(',', stderr);
+                    }
+                    fprintf(stderr, "%d", tokens[i]);
+                }
+                fputc('\n', stderr);
+            }
         });
 
     fprintf(stderr, "\n\nGenerated token IDs:\n");
