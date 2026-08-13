@@ -17,6 +17,13 @@ import subprocess
 import sys
 
 
+def remove_mask_tokens(token_ids, mask_token_id):
+    """Remove unresolved masks using the selected tokenizer's metadata."""
+    if mask_token_id is None:
+        return token_ids
+    return [token_id for token_id in token_ids if token_id != mask_token_id]
+
+
 def main():
     parser = argparse.ArgumentParser(description="Generate text with diffuse-cpp")
     parser.add_argument("--model-dir", "-m", required=True,
@@ -136,9 +143,9 @@ def main():
     output_ids = [int(x) for x in output_line.split(",")]
 
     # --- Detokenize ---
-    # Filter out mask tokens and special tokens
-    mask_id = 126336
-    output_ids_clean = [t for t in output_ids if t != mask_id]
+    # Filter out unresolved mask tokens before decoding. Different supported
+    # model tokenizers assign different IDs to the mask token.
+    output_ids_clean = remove_mask_tokens(output_ids, tokenizer.mask_token_id)
 
     output_text = tokenizer.decode(output_ids_clean, skip_special_tokens=True)
 

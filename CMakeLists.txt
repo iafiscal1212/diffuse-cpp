@@ -59,6 +59,10 @@ if(DIFFUSE_BUILD_TESTS)
             NAME test-validate-logits
             COMMAND ${Python3_EXECUTABLE}
                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/test-validate-logits.py)
+        add_test(
+            NAME test-generate
+            COMMAND ${Python3_EXECUTABLE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tests/test-generate.py)
     endif()
 
     add_executable(test-cache tests/test-cache.cpp)
