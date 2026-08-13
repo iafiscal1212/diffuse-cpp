@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end test: create tiny model, convert, load in C++, run forward pass."""
 
+import importlib.util
 import json
 import os
 import sys
@@ -101,6 +102,26 @@ def main():
         if result.returncode != 0:
             print(f"FAIL: test-forward exited with code {result.returncode}")
             sys.exit(1)
+
+        # Exercise the real dump-logits executable through the same Python
+        # wrapper used for PyTorch/C++ validation.
+        validator_path = os.path.join(project_dir, "tools", "validate-logits.py")
+        validator_spec = importlib.util.spec_from_file_location(
+            "diffuse_validate_logits", validator_path)
+        validator = importlib.util.module_from_spec(validator_spec)
+        validator_spec.loader.exec_module(validator)
+
+        dump_binary = os.path.join(build_dir, "dump-logits")
+        dump_tokens = [1, 2, 3, 4]
+        dumped_logits = validator.run_cpp(
+            gguf_path, dump_binary, dump_tokens, n_threads=4)
+        if dumped_logits.shape != (len(dump_tokens), VOCAB):
+            print(f"FAIL: unexpected dumped logit shape {dumped_logits.shape}")
+            sys.exit(1)
+        if not np.all(np.isfinite(dumped_logits)):
+            print("FAIL: dump-logits returned non-finite values")
+            sys.exit(1)
+        print("dump-logits wrapper OK")
 
         print("\nEnd-to-end test PASSED!")
 

@@ -8,23 +8,20 @@ Usage:
     python validate-logits.py \
         --model /path/to/LLaDA-8B-Instruct \
         --gguf llada-8b-f16.gguf \
-        --cpp-bin ./build/diffuse-cli \
+        --cpp-bin ./build/dump-logits \
         --tokens "1,2,3,4,5,6,7,8"
 
     # Or with prompt (requires tokenizer):
     python validate-logits.py \
         --model /path/to/LLaDA-8B-Instruct \
         --gguf llada-8b-f16.gguf \
-        --cpp-bin ./build/diffuse-cli \
+        --cpp-bin ./build/dump-logits \
         --prompt "Hello world"
 """
 
 import argparse
-import json
 import os
-import struct
 import subprocess
-import sys
 import tempfile
 import time
 
@@ -87,34 +84,44 @@ def run_pytorch(model_dir, token_ids):
 
 
 def run_cpp(gguf_path, cpp_bin, token_ids, n_threads=4):
-    """Run forward pass with diffuse-cpp. Returns logits [n_tokens, vocab_size].
-
-    Since the CLI doesn't output raw logits yet, we use a helper binary.
-    For now, write a small C++ helper that dumps logits to a binary file.
-    """
-    # Build tokens string
+    """Run dump-logits and return float32 logits [n_tokens, vocab_size]."""
     tokens_str = ",".join(map(str, token_ids))
+    with tempfile.TemporaryDirectory() as tmpdir:
+        output_path = os.path.join(tmpdir, "logits.bin")
+        command = [
+            cpp_bin,
+            "-m", gguf_path,
+            "--tokens", tokens_str,
+            "-o", output_path,
+            "-t", str(n_threads),
+        ]
+        result = subprocess.run(command, capture_output=True, text=True)
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"dump-logits exited with code {result.returncode}:\n{result.stderr}"
+            )
 
-    # We need a way to get raw logits from C++. For validation, we write
-    # a temporary Python script that calls the C library via ctypes.
-    # Actually, the simplest approach: modify the test to dump logits.
-    # For now, use the test-forward binary approach:
+        with open(output_path, "rb") as logits_file:
+            header = np.fromfile(logits_file, dtype=np.int32, count=2)
+            logits = np.fromfile(logits_file, dtype=np.float32)
 
-    # Write a small Python script that uses the GGUF file to get metadata,
-    # then we'll compare at the tensor level instead.
-    print("NOTE: Raw logits comparison requires the C++ binary to dump logits.")
-    print("      For now, validating conversion correctness at tensor level.")
-    print("      Full logit comparison will be available after adding --dump-logits to CLI.")
-
-    return None
+    if header.size != 2:
+        raise RuntimeError("dump-logits output is missing its shape header")
+    n_tokens, n_vocab = map(int, header)
+    if n_tokens != len(token_ids):
+        raise RuntimeError(
+            f"dump-logits returned {n_tokens} rows for {len(token_ids)} tokens"
+        )
+    if logits.size != n_tokens * n_vocab:
+        raise RuntimeError(
+            f"dump-logits wrote {logits.size} values for shape "
+            f"{n_tokens} x {n_vocab}"
+        )
+    return logits.reshape(n_tokens, n_vocab)
 
 
 def compare_logits(pytorch_logits, cpp_logits, top_k=10):
     """Compare logit distributions between PyTorch and C++."""
-    if cpp_logits is None:
-        print("\nSkipping logit comparison (C++ logits not available)")
-        return
-
     n_tokens, vocab_size = pytorch_logits.shape
     assert cpp_logits.shape == pytorch_logits.shape, \
         f"Shape mismatch: PyTorch {pytorch_logits.shape} vs C++ {cpp_logits.shape}"
@@ -155,7 +162,8 @@ def main():
     parser = argparse.ArgumentParser(description="Validate forward pass logits")
     parser.add_argument("--model", "-m", required=True, help="HF model directory")
     parser.add_argument("--gguf", "-g", required=True, help="GGUF file path")
-    parser.add_argument("--cpp-bin", default="./build/diffuse-cli", help="C++ CLI binary")
+    parser.add_argument("--cpp-bin", default="./build/dump-logits",
+                        help="Path to the dump-logits binary")
     parser.add_argument("--tokens", help="Comma-separated token IDs")
     parser.add_argument("--prompt", "-p", help="Text prompt (tokenized automatically)")
     parser.add_argument("--threads", "-t", type=int, default=4, help="C++ threads")
