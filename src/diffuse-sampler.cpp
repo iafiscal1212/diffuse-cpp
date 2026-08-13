@@ -163,7 +163,7 @@ std::vector<int32_t> diffuse_sample(
         } else {
             // ── Steps 1+: cached forward, only active positions ──
             cache.compute_active_set(seq.data(), is_masked, total_len,
-                                     step, cache_keep_active,
+                                     step, cache_keep_active, shift_logits,
                                      cached_positions, active_positions,
                                      active_to_orig);
             n_active = (int)active_positions.size();

@@ -61,6 +61,10 @@ if(DIFFUSE_BUILD_TESTS)
                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/test-validate-logits.py)
     endif()
 
+    add_executable(test-cache tests/test-cache.cpp)
+    target_link_libraries(test-cache PRIVATE diffuse)
+    add_test(NAME test-cache COMMAND test-cache)
+
     add_executable(test-forward tests/test-forward.cpp)
     target_link_libraries(test-forward PRIVATE diffuse)
     add_test(NAME test-forward COMMAND test-forward)
