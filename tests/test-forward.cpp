@@ -1,4 +1,5 @@
 #include "diffuse.h"
+#include "diffuse-sampler.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -33,14 +34,38 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "PASS: sampler params defaults\n");
     }
 
-    // Test 3: Model load failure on non-existent file
+    // Test 3: Confidence is a normalized probability, not a raw logit.
+    {
+        const float confident_logits[] = {logf(3.0f), 0.0f};
+        const float offset_logits[] = {
+            logf(1.5f) + 100.0f,
+            100.0f,
+        };
+        const auto confident = diffuse_compute_logit_stats(confident_logits, 2);
+        const auto offset = diffuse_compute_logit_stats(offset_logits, 2);
+        ASSERT(confident.top_token == 0,
+               "logit stats should select the highest logit");
+        ASSERT(fabsf(confident.top_probability - 0.75f) < 1e-6f,
+               "logit stats should report normalized top-1 confidence");
+        ASSERT(fabsf(confident.probability_margin - 0.5f) < 1e-6f,
+               "logit stats should report the top-1/top-2 probability margin");
+        ASSERT(offset_logits[0] > confident_logits[0],
+               "test rows should demonstrate misleading raw-logit ordering");
+        ASSERT(confident.top_probability > offset.top_probability,
+               "normalized confidence should reverse the raw-logit ordering");
+        ASSERT(confident.probability_margin > offset.probability_margin,
+               "probability margin should reverse the raw-logit ordering");
+        fprintf(stderr, "PASS: normalized sampler confidence\n");
+    }
+
+    // Test 4: Model load failure on non-existent file
     {
         // This should fail gracefully (exit with error from DIFFUSE_DIE)
         // We just verify the function signature compiles
         fprintf(stderr, "PASS: API compilation check\n");
     }
 
-    // Test 4: Full forward pass (requires model file)
+    // Test 5: Full forward pass (requires model file)
     if (argc > 1) {
         const char * model_path = argv[1];
         fprintf(stderr, "Running forward pass test with model: %s\n", model_path);

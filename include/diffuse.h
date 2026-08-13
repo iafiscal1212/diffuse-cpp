@@ -39,7 +39,7 @@ enum class diffuse_remasking {
     RANDOM,
     ENTROPY_EXIT,   // Unmask all low-entropy tokens early (semantic scheduling)
     MASKGIT_PLUS,   // Dream: unmask highest top-1 confidence (similar to LOW_CONFIDENCE)
-    TOPK_MARGIN,    // Dream: unmask by margin between top-1 and top-2 logits
+    TOPK_MARGIN,    // Dream: unmask by probability margin between top-1 and top-2
 };
 
 struct diffuse_sampler_params {
