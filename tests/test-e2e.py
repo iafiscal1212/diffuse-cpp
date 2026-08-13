@@ -2,8 +2,10 @@
 """End-to-end test: create tiny model, convert, load in C++, run forward pass."""
 
 import importlib.util
+import argparse
 import json
 import os
+import shutil
 import sys
 import tempfile
 import subprocess
@@ -15,17 +17,28 @@ except ImportError:
     print("SKIP: safetensors not installed")
     sys.exit(0)
 
-HIDDEN = 64
+HIDDEN = 256
 N_HEADS = 4
 N_LAYERS = 2
 VOCAB = 256
-FF = 128
+FF = 512
 MASK_ID = 200
 
+def parse_args():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--build-dir", default="build")
+    parser.add_argument("--device")
+    parser.add_argument("--keep-gguf")
+    return parser.parse_args()
+
+
 def main():
+    args = parse_args()
     script_dir = os.path.dirname(os.path.abspath(__file__))
     project_dir = os.path.dirname(script_dir)
-    build_dir = os.path.join(project_dir, "build")
+    build_dir = args.build_dir
+    if not os.path.isabs(build_dir):
+        build_dir = os.path.join(project_dir, build_dir)
 
     test_binary = os.path.join(build_dir, "test-forward")
     if not os.path.exists(test_binary):
@@ -92,8 +105,12 @@ def main():
         env = os.environ.copy()
         env["LD_LIBRARY_PATH"] = f"{build_dir}:{build_dir}/ggml/src"
 
+        command = [test_binary, gguf_path]
+        if args.device:
+            command.append(args.device)
+
         result = subprocess.run(
-            [test_binary, gguf_path],
+            command,
             capture_output=True, text=True, env=env, timeout=30,
         )
 
@@ -122,6 +139,12 @@ def main():
             print("FAIL: dump-logits returned non-finite values")
             sys.exit(1)
         print("dump-logits wrapper OK")
+
+        if args.keep_gguf:
+            output_path = os.path.abspath(args.keep_gguf)
+            os.makedirs(os.path.dirname(output_path), exist_ok=True)
+            shutil.copy2(gguf_path, output_path)
+            print(f"Kept synthetic GGUF at {output_path}")
 
         print("\nEnd-to-end test PASSED!")
 

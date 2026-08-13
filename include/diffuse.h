@@ -90,6 +90,8 @@ using diffuse_step_callback = std::function<void(
 
 // ── Model API ──────────────────────────────────────────────────
 diffuse_model * diffuse_model_load(const std::string & path, int n_threads);
+diffuse_model * diffuse_model_load(const std::string & path, int n_threads,
+                                   const std::string & device_name);
 void            diffuse_model_free(diffuse_model * model);
 const diffuse_hparams & diffuse_model_hparams(const diffuse_model * model);
 

@@ -3,6 +3,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 #include <cmath>
 #include <vector>
 
@@ -94,6 +95,53 @@ int main(int argc, char ** argv) {
         }
         ASSERT(sum > 0.0f, "logits should not be all zeros");
         fprintf(stderr, "PASS: forward pass (logits sum=%.2f)\n", sum);
+
+        if (argc > 2) {
+            const char * device_name = argv[2];
+            fprintf(stderr, "Comparing device forward pass on: %s\n", device_name);
+
+            diffuse_model * device_model = diffuse_model_load(model_path, 4, device_name);
+            ASSERT(device_model != nullptr, "device model should load");
+            diffuse_context * device_ctx = diffuse_context_new(device_model, n_tokens, 4);
+            if (device_ctx == nullptr) {
+                diffuse_model_free(device_model);
+                ASSERT(false, "device context should initialize");
+            }
+
+            std::vector<float> device_logits(logits.size());
+            ok = diffuse_forward(device_ctx, tokens.data(), n_tokens, device_logits.data());
+            if (!ok) {
+                diffuse_context_free(device_ctx);
+                diffuse_model_free(device_model);
+                ASSERT(false, "device forward pass should succeed");
+            }
+
+            float max_abs_diff = 0.0f;
+            float max_abs_ref = 0.0f;
+            double squared_error = 0.0;
+            double squared_reference = 0.0;
+            bool all_finite = true;
+            for (size_t i = 0; i < logits.size(); ++i) {
+                all_finite = all_finite && std::isfinite(device_logits[i]);
+                const float diff = device_logits[i] - logits[i];
+                max_abs_diff = std::max(max_abs_diff, fabsf(diff));
+                max_abs_ref = std::max(max_abs_ref, fabsf(logits[i]));
+                squared_error += (double)diff * diff;
+                squared_reference += (double)logits[i] * logits[i];
+            }
+            const double nmse = squared_error / squared_reference;
+            fprintf(stderr, "%s comparison: max abs diff=%.6g, max abs ref=%.6g, NMSE=%.6g\n",
+                    device_name, max_abs_diff, max_abs_ref, nmse);
+
+            diffuse_context_free(device_ctx);
+            diffuse_model_free(device_model);
+
+            ASSERT(all_finite, "device logits should be finite");
+            // GGML uses NMSE for quantized backend comparisons. Allow for
+            // accumulation across this randomized two-layer graph.
+            ASSERT(nmse <= 2e-3, "device logits should match CPU reference (NMSE <= 0.002)");
+            fprintf(stderr, "PASS: %s logits match CPU\n", device_name);
+        }
 
         diffuse_context_free(ctx);
         diffuse_model_free(model);

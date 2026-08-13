@@ -2,6 +2,7 @@
 
 #include "diffuse.h"
 #include "ggml.h"
+#include "ggml-alloc.h"
 #include "gguf.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
@@ -63,8 +64,10 @@ struct diffuse_model {
 
     // GGML backend
     ggml_backend_t          backend = nullptr;
+    ggml_backend_t          cpu_backend = nullptr;
     ggml_backend_buffer_t   buf     = nullptr;
     struct ggml_context    * ctx     = nullptr;     // weight context
+    std::string             device_name = "CPU";
 };
 
 // ── Compute context ────────────────────────────────────────────
@@ -75,5 +78,7 @@ struct diffuse_context {
 
     ggml_backend_t        backend = nullptr;
     ggml_backend_buffer_t buf     = nullptr;
+    ggml_backend_sched_t  sched   = nullptr;
     struct ggml_context  * ctx    = nullptr;     // compute context
+    bool placement_logged = false;
 };

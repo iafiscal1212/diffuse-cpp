@@ -29,12 +29,14 @@ struct ggml_cgraph * diffuse_build_graph(
     struct ggml_tensor * inp_tokens = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, N);
     ggml_set_name(inp_tokens, "inp_tokens");
     ggml_set_input(inp_tokens);
-    memcpy(inp_tokens->data, tokens, N * sizeof(int32_t));
+    if (inp_tokens->data != nullptr) {
+        memcpy(inp_tokens->data, tokens, N * sizeof(int32_t));
+    }
 
     struct ggml_tensor * inp_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, N);
     ggml_set_name(inp_pos, "inp_pos");
     ggml_set_input(inp_pos);
-    {
+    if (inp_pos->data != nullptr) {
         int32_t * pos_data = (int32_t *)inp_pos->data;
         for (int i = 0; i < N; i++) pos_data[i] = i;
     }
@@ -306,11 +308,65 @@ static struct ggml_cgraph * diffuse_build_graph_extractable(
 }
 
 // ── Full forward pass with cache extraction ─────────────────────
+static size_t diffuse_max_graph_nodes(const diffuse_model * model) {
+    return (size_t)model->hparams.n_layer * 4096
+         + (size_t)model->hparams.n_layer * 8 + 256;
+}
+
+static bool diffuse_sched_compute(diffuse_context * ctx,
+                                  struct ggml_cgraph * graph,
+                                  const int32_t * tokens,
+                                  int n_tokens) {
+    ggml_backend_sched_reset(ctx->sched);
+    if (!ggml_backend_sched_alloc_graph(ctx->sched, graph)) {
+        DIFFUSE_LOG("failed to allocate scheduled compute graph");
+        return false;
+    }
+
+    struct ggml_tensor * inp_tokens = ggml_graph_get_tensor(graph, "inp_tokens");
+    struct ggml_tensor * inp_pos = ggml_graph_get_tensor(graph, "inp_pos");
+    if (inp_tokens == nullptr || inp_pos == nullptr) {
+        DIFFUSE_LOG("scheduled graph inputs not found");
+        return false;
+    }
+
+    std::vector<int32_t> positions(n_tokens);
+    for (int i = 0; i < n_tokens; ++i) positions[i] = i;
+    ggml_backend_tensor_set(inp_tokens, tokens, 0, n_tokens * sizeof(int32_t));
+    ggml_backend_tensor_set(inp_pos, positions.data(), 0, n_tokens * sizeof(int32_t));
+
+    if (!ctx->placement_logged) {
+        int device_nodes = 0;
+        int cpu_nodes = 0;
+        for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+            ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(
+                ctx->sched, ggml_graph_node(graph, i));
+            if (backend == ctx->model->backend) ++device_nodes;
+            if (backend == ctx->model->cpu_backend) ++cpu_nodes;
+        }
+        DIFFUSE_LOG("  graph placement: %s=%d nodes, CPU=%d nodes",
+                    ctx->model->device_name.c_str(), device_nodes, cpu_nodes);
+        if (device_nodes == 0) {
+            DIFFUSE_LOG("scheduled graph did not place any operations on %s",
+                        ctx->model->device_name.c_str());
+            return false;
+        }
+        ctx->placement_logged = true;
+    }
+
+    return ggml_backend_sched_graph_compute(ctx->sched, graph) == GGML_STATUS_SUCCESS;
+}
+
 bool diffuse_forward_full(diffuse_context * ctx,
                           const int32_t * tokens, int n_tokens,
                           float * logits_out,
                           diffuse_step_cache * cache) {
     const auto & hp = ctx->model->hparams;
+
+    if (ctx->sched != nullptr && cache != nullptr) {
+        DIFFUSE_LOG("inter-step cache is not yet supported with device offload");
+        return false;
+    }
 
     // Buffer size: same as original + extra for named K,V output tensors
     size_t per_layer = (size_t)n_tokens * hp.n_embd * sizeof(float) * 10
@@ -322,10 +378,16 @@ bool diffuse_forward_full(diffuse_context * ctx,
     buf_size += 256ull * 1024 * 1024;
     buf_size = (size_t)(buf_size * 1.5);
 
+    const bool scheduled = ctx->sched != nullptr;
+    const size_t graph_nodes = diffuse_max_graph_nodes(ctx->model);
+    const size_t context_size = scheduled
+        ? ggml_tensor_overhead() * graph_nodes + ggml_graph_overhead_custom(graph_nodes, false)
+        : buf_size;
+
     struct ggml_init_params cparams = {
-        /*.mem_size   = */ buf_size,
+        /*.mem_size   = */ context_size,
         /*.mem_buffer = */ nullptr,
-        /*.no_alloc   = */ false,
+        /*.no_alloc   = */ scheduled,
     };
     struct ggml_context * ctx_compute = ggml_init(cparams);
     if (!ctx_compute) {
@@ -337,7 +399,14 @@ bool diffuse_forward_full(diffuse_context * ctx,
         ? diffuse_build_graph_extractable(ctx, ctx_compute, tokens, n_tokens)
         : diffuse_build_graph(ctx, ctx_compute, tokens, n_tokens);
 
-    enum ggml_status status = ggml_graph_compute_with_ctx(ctx_compute, gf, ctx->n_threads);
+    enum ggml_status status = GGML_STATUS_SUCCESS;
+    if (scheduled) {
+        if (!diffuse_sched_compute(ctx, gf, tokens, n_tokens)) {
+            status = GGML_STATUS_FAILED;
+        }
+    } else {
+        status = ggml_graph_compute_with_ctx(ctx_compute, gf, ctx->n_threads);
+    }
     if (status != GGML_STATUS_SUCCESS) {
         DIFFUSE_LOG("graph compute failed with status %d", (int)status);
         ggml_free(ctx_compute);
@@ -351,7 +420,12 @@ bool diffuse_forward_full(diffuse_context * ctx,
         ggml_free(ctx_compute);
         return false;
     }
-    memcpy(logits_out, logits->data, (size_t)n_tokens * hp.n_vocab * sizeof(float));
+    const size_t logits_bytes = (size_t)n_tokens * hp.n_vocab * sizeof(float);
+    if (scheduled) {
+        ggml_backend_tensor_get(logits, logits_out, 0, logits_bytes);
+    } else {
+        memcpy(logits_out, logits->data, logits_bytes);
+    }
 
     // Extract K,V into cache
     if (cache) {
@@ -685,11 +759,23 @@ diffuse_context * diffuse_context_new(const diffuse_model * model, int n_ctx, in
     ctx->model     = model;
     ctx->n_ctx     = n_ctx;
     ctx->n_threads = n_threads;
+
+    if (model->backend != nullptr) {
+        ggml_backend_t backends[] = { model->backend, model->cpu_backend };
+        ctx->sched = ggml_backend_sched_new(
+            backends, nullptr, 2, diffuse_max_graph_nodes(model), false, true);
+        if (ctx->sched == nullptr) {
+            delete ctx;
+            return nullptr;
+        }
+        ctx->backend = model->backend;
+    }
     return ctx;
 }
 
 void diffuse_context_free(diffuse_context * ctx) {
     if (!ctx) return;
+    if (ctx->sched) ggml_backend_sched_free(ctx->sched);
     if (ctx->buf) ggml_backend_buffer_free(ctx->buf);
     if (ctx->ctx) ggml_free(ctx->ctx);
     delete ctx;

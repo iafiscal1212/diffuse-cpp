@@ -10,6 +10,7 @@ static void print_usage(const char * prog) {
     fprintf(stderr, "Usage: %s [options]\n", prog);
     fprintf(stderr, "\nOptions:\n");
     fprintf(stderr, "  -m PATH     Model file (GGUF)\n");
+    fprintf(stderr, "  --device NAME  Offload model and graph to an exact device name\n");
     fprintf(stderr, "  --list-devices  List available compute devices and exit\n");
     fprintf(stderr, "  -p TEXT     Prompt text\n");
     fprintf(stderr, "  -n INT      Tokens to generate (default: 128)\n");
@@ -40,6 +41,7 @@ static std::vector<int32_t> parse_tokens(const char * str) {
 
 int main(int argc, char ** argv) {
     std::string model_path;
+    std::string device_name;
     std::string prompt;
     std::vector<int32_t> input_tokens;
     int n_generate = 128;
@@ -56,7 +58,9 @@ int main(int argc, char ** argv) {
     bool list_devices = false;
 
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--list-devices") == 0) {
+        if (strcmp(argv[i], "--device") == 0 && i + 1 < argc) {
+            device_name = argv[++i];
+        } else if (strcmp(argv[i], "--list-devices") == 0) {
             list_devices = true;
         } else if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) {
             model_path = argv[++i];
@@ -132,7 +136,9 @@ int main(int argc, char ** argv) {
 
     // Load model
     fprintf(stderr, "Loading model...\n");
-    diffuse_model * model = diffuse_model_load(model_path, n_threads);
+    diffuse_model * model = device_name.empty()
+        ? diffuse_model_load(model_path, n_threads)
+        : diffuse_model_load(model_path, n_threads, device_name);
     if (!model) {
         fprintf(stderr, "Failed to load model\n");
         return 1;
@@ -141,6 +147,11 @@ int main(int argc, char ** argv) {
     const auto & hp = diffuse_model_hparams(model);
     int n_ctx = (int)input_tokens.size() + n_generate;
     diffuse_context * ctx = diffuse_context_new(model, n_ctx, n_threads);
+    if (!ctx) {
+        fprintf(stderr, "Failed to initialize compute context\n");
+        diffuse_model_free(model);
+        return 1;
+    }
 
     // Setup sampler params
     diffuse_sampler_params sparams;

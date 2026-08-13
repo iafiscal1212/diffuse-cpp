@@ -1,5 +1,8 @@
 #include "diffuse-model.h"
 
+#include <algorithm>
+#include <fstream>
+
 // ── GGUF metadata key helpers ──────────────────────────────────
 static int64_t find_key(const struct gguf_context * gctx, const char * key) {
     int64_t id = gguf_find_key(gctx, key);
@@ -79,14 +82,62 @@ static struct ggml_tensor * get_tensor(struct ggml_context * ctx, const char * n
     return t;
 }
 
+static bool load_backend_weights(const std::string & path,
+                                 struct ggml_context * ctx,
+                                 const struct gguf_context * gctx) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) return false;
+
+    std::vector<char> read_buf(4 * 1024 * 1024);
+    const int64_t n_tensors = gguf_get_n_tensors(gctx);
+
+    for (int64_t i = 0; i < n_tensors; ++i) {
+        const char * name = gguf_get_tensor_name(gctx, i);
+        struct ggml_tensor * tensor = ggml_get_tensor(ctx, name);
+        if (tensor == nullptr) continue;
+
+        const size_t offset = gguf_get_data_offset(gctx) + gguf_get_tensor_offset(gctx, i);
+        file.seekg(static_cast<std::streamoff>(offset));
+        if (!file) return false;
+
+        const size_t nbytes = ggml_nbytes(tensor);
+        for (size_t pos = 0; pos < nbytes; pos += read_buf.size()) {
+            const size_t chunk = std::min(read_buf.size(), nbytes - pos);
+            file.read(read_buf.data(), static_cast<std::streamsize>(chunk));
+            if (!file) return false;
+            ggml_backend_tensor_set(tensor, read_buf.data(), pos, chunk);
+        }
+    }
+
+    return true;
+}
+
 // ── Load model from GGUF ───────────────────────────────────────
-diffuse_model * diffuse_model_load_impl(const std::string & path, int n_threads) {
+diffuse_model * diffuse_model_load_impl(const std::string & path, int n_threads,
+                                        const std::string & device_name) {
     DIFFUSE_LOG("loading model from %s", path.c_str());
+
+    ggml_backend_dev_t selected_device = nullptr;
+    bool use_device_backend = false;
+    if (!device_name.empty()) {
+        selected_device = ggml_backend_dev_by_name(device_name.c_str());
+        if (selected_device == nullptr) {
+            DIFFUSE_DIE("compute device not found: %s (use --list-devices)", device_name.c_str());
+        }
+
+        const auto type = ggml_backend_dev_type(selected_device);
+        use_device_backend = type == GGML_BACKEND_DEVICE_TYPE_GPU ||
+                             type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+        if (!use_device_backend && type != GGML_BACKEND_DEVICE_TYPE_CPU) {
+            DIFFUSE_DIE("compute device %s cannot store model weights",
+                        ggml_backend_dev_name(selected_device));
+        }
+    }
 
     // Open GGUF file — gguf_init_from_file allocates a ggml_context with tensors
     struct ggml_context * meta_ctx = nullptr;
     struct gguf_init_params gparams = {
-        /*.no_alloc = */ false,
+        /*.no_alloc = */ use_device_backend,
         /*.ctx      = */ &meta_ctx,
     };
     struct gguf_context * gctx = gguf_init_from_file(path.c_str(), gparams);
@@ -177,6 +228,38 @@ diffuse_model * diffuse_model_load_impl(const std::string & path, int n_threads)
         l.bv = ggml_get_tensor(meta_ctx, fmt_layer("blk.%d.attn_v.bias", i).c_str());
     }
 
+    if (use_device_backend) {
+        model->backend = ggml_backend_dev_init(selected_device, nullptr);
+        if (model->backend == nullptr) {
+            DIFFUSE_DIE("failed to initialize compute device: %s",
+                        ggml_backend_dev_name(selected_device));
+        }
+
+        ggml_backend_dev_t cpu_device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        model->cpu_backend = cpu_device != nullptr
+            ? ggml_backend_dev_init(cpu_device, nullptr)
+            : nullptr;
+        if (model->cpu_backend == nullptr) {
+            DIFFUSE_DIE("failed to initialize CPU fallback backend");
+        }
+        ggml_backend_cpu_set_n_threads(model->cpu_backend, n_threads);
+
+        model->buf = ggml_backend_alloc_ctx_tensors(meta_ctx, model->backend);
+        if (model->buf == nullptr) {
+            DIFFUSE_DIE("failed to allocate model weights on %s",
+                        ggml_backend_dev_name(selected_device));
+        }
+        if (!load_backend_weights(path, meta_ctx, gctx)) {
+            DIFFUSE_DIE("failed to load model weights onto %s",
+                        ggml_backend_dev_name(selected_device));
+        }
+
+        model->device_name = ggml_backend_dev_name(selected_device);
+        DIFFUSE_LOG("  weights: %s backend, %.2f MiB",
+                    model->device_name.c_str(),
+                    ggml_backend_buffer_get_size(model->buf) / (1024.0 * 1024.0));
+    }
+
     DIFFUSE_LOG("model loaded: %lld tensors",
                 (long long)gguf_get_n_tensors(gctx));
     gguf_free(gctx);  // frees metadata, but ggml_context (weights) stays alive
@@ -188,13 +271,19 @@ void diffuse_model_free_impl(diffuse_model * model) {
     if (!model) return;
     if (model->buf)     ggml_backend_buffer_free(model->buf);
     if (model->ctx)     ggml_free(model->ctx);
+    if (model->cpu_backend) ggml_backend_free(model->cpu_backend);
     if (model->backend) ggml_backend_free(model->backend);
     delete model;
 }
 
 // ── Public API wrappers ────────────────────────────────────────
 diffuse_model * diffuse_model_load(const std::string & path, int n_threads) {
-    return diffuse_model_load_impl(path, n_threads);
+    return diffuse_model_load_impl(path, n_threads, "");
+}
+
+diffuse_model * diffuse_model_load(const std::string & path, int n_threads,
+                                   const std::string & device_name) {
+    return diffuse_model_load_impl(path, n_threads, device_name);
 }
 
 void diffuse_model_free(diffuse_model * model) {

@@ -266,6 +266,11 @@ static bool ar_forward_impl(
         float * logits_out,
         bool profile = false) {
 
+    if (ctx->sched != nullptr) {
+        DIFFUSE_LOG("autoregressive execution is not yet supported with device offload");
+        return false;
+    }
+
     const auto & hp = ctx->model->hparams;
     const int n_past = cache->n_past;
     const int n_kv   = n_past + n_new;

@@ -99,7 +99,10 @@ std::vector<int32_t> diffuse_sample(
     std::mt19937 rng(params.seed);
 
     // ── Inter-step KV cache ──────────────────────────────────────
-    const bool use_cache = params.use_cache;
+    const bool use_cache = params.use_cache && ctx->sched == nullptr;
+    if (params.use_cache && !use_cache) {
+        DIFFUSE_LOG("inter-step cache disabled for device-offloaded generation");
+    }
     diffuse_step_cache cache;
     if (use_cache) {
         cache.init(total_len, prompt_len,
