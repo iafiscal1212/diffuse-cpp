@@ -10,6 +10,7 @@ static void print_usage(const char * prog) {
     fprintf(stderr, "Usage: %s [options]\n", prog);
     fprintf(stderr, "\nOptions:\n");
     fprintf(stderr, "  -m PATH     Model file (GGUF)\n");
+    fprintf(stderr, "  --list-devices  List available compute devices and exit\n");
     fprintf(stderr, "  -p TEXT     Prompt text\n");
     fprintf(stderr, "  -n INT      Tokens to generate (default: 128)\n");
     fprintf(stderr, "  -s INT      Diffusion steps (default: 32)\n");
@@ -52,9 +53,12 @@ int main(int argc, char ** argv) {
     bool use_cache = true;
     int cache_refresh = 0;
     int cache_keep_active = 0;
+    bool list_devices = false;
 
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "--list-devices") == 0) {
+            list_devices = true;
+        } else if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) {
             model_path = argv[++i];
         } else if (strcmp(argv[i], "-p") == 0 && i + 1 < argc) {
             prompt = argv[++i];
@@ -91,6 +95,19 @@ int main(int argc, char ** argv) {
             print_usage(argv[0]);
             return 0;
         }
+    }
+
+    if (list_devices) {
+        const auto devices = diffuse_available_devices();
+        for (const auto & device : devices) {
+            printf("%-8s %-16s %s (%zu MiB free, %zu MiB total)\n",
+                   diffuse_device_type_name(device.type),
+                   device.name.c_str(),
+                   device.description.c_str(),
+                   device.memory_free / (1024 * 1024),
+                   device.memory_total / (1024 * 1024));
+        }
+        return devices.empty() ? 1 : 0;
     }
 
     if (model_path.empty()) {

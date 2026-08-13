@@ -2,6 +2,7 @@
 
 // diffuse-cpp public API
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -10,6 +11,26 @@
 // Forward declarations
 struct diffuse_model;
 struct diffuse_context;
+
+enum class diffuse_device_type {
+    CPU,
+    GPU,
+    IGPU,
+    ACCEL,
+    UNKNOWN,
+};
+
+struct diffuse_device_info {
+    std::string         name;
+    std::string         description;
+    diffuse_device_type type         = diffuse_device_type::UNKNOWN;
+    size_t              memory_free  = 0;
+    size_t              memory_total = 0;
+    bool                async        = false;
+};
+
+std::vector<diffuse_device_info> diffuse_available_devices();
+const char * diffuse_device_type_name(diffuse_device_type type);
 
 // ── Hyperparameters ────────────────────────────────────────────
 struct diffuse_hparams {
