@@ -2,6 +2,7 @@
 
 // diffuse-cpp public API
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -10,6 +11,26 @@
 // Forward declarations
 struct diffuse_model;
 struct diffuse_context;
+
+enum class diffuse_device_type {
+    CPU,
+    GPU,
+    IGPU,
+    ACCEL,
+    UNKNOWN,
+};
+
+struct diffuse_device_info {
+    std::string         name;
+    std::string         description;
+    diffuse_device_type type         = diffuse_device_type::UNKNOWN;
+    size_t              memory_free  = 0;
+    size_t              memory_total = 0;
+    bool                async        = false;
+};
+
+std::vector<diffuse_device_info> diffuse_available_devices();
+const char * diffuse_device_type_name(diffuse_device_type type);
 
 // ── Hyperparameters ────────────────────────────────────────────
 struct diffuse_hparams {
@@ -39,7 +60,7 @@ enum class diffuse_remasking {
     RANDOM,
     ENTROPY_EXIT,   // Unmask all low-entropy tokens early (semantic scheduling)
     MASKGIT_PLUS,   // Dream: unmask highest top-1 confidence (similar to LOW_CONFIDENCE)
-    TOPK_MARGIN,    // Dream: unmask by margin between top-1 and top-2 logits
+    TOPK_MARGIN,    // Dream: unmask by probability margin between top-1 and top-2
 };
 
 struct diffuse_sampler_params {
@@ -69,6 +90,8 @@ using diffuse_step_callback = std::function<void(
 
 // ── Model API ──────────────────────────────────────────────────
 diffuse_model * diffuse_model_load(const std::string & path, int n_threads);
+diffuse_model * diffuse_model_load(const std::string & path, int n_threads,
+                                   const std::string & device_name);
 void            diffuse_model_free(diffuse_model * model);
 const diffuse_hparams & diffuse_model_hparams(const diffuse_model * model);
 

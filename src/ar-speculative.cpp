@@ -73,8 +73,8 @@ std::vector<int32_t> ar_speculative_generate(
     draft_cache.init(total_ctx, (int)d_hp.n_layer,
                      (int)d_hp.n_embd_head(), (int)d_hp.n_head_kv);
 
-    // ── Persistent threadpools ──────────────────────────────────
-    {
+    // ── Persistent CPU threadpools ──────────────────────────────
+    if (target_ctx->sched == nullptr) {
         auto tp = ggml_threadpool_params_default(target_ctx->n_threads);
         tp.strict_cpu = true;
         tp.prio = GGML_SCHED_PRIO_HIGH;
@@ -83,7 +83,7 @@ std::vector<int32_t> ar_speculative_generate(
                     target_ctx->n_threads, (int)t_hp.n_layer,
                     (int)t_hp.n_head_kv, (int)t_hp.n_embd_head());
     }
-    {
+    if (draft_ctx->sched == nullptr) {
         auto tp = ggml_threadpool_params_default(draft_ctx->n_threads);
         tp.strict_cpu = true;
         tp.prio = GGML_SCHED_PRIO_NORMAL;

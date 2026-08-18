@@ -119,6 +119,40 @@ cmake --build build -j$(nproc)
     --remasking entropy_exit
 ```
 
+### GPU offload (experimental)
+
+Build GGML with the backend for your platform. Metal is enabled by default on
+macOS; Vulkan and CUDA are opt-in:
+
+```bash
+# Linux / Windows with Vulkan
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON
+
+# NVIDIA CUDA
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON
+
+cmake --build build -j
+```
+
+List the exact GGML device names available in that build, then select one:
+
+```bash
+./build/diffuse-cli --list-devices
+./build/diffuse-cli -m model.gguf --device Vulkan0 --tokens "..." -n 64 -s 16
+```
+
+The selected device holds the model weights and receives the supported graph
+operations. The CLI reports model allocation and per-backend graph node counts
+so an offload cannot silently become CPU-only execution. Integrated GPUs are
+valid devices and are reported separately as `IGPU`.
+
+GPU offload supports full and inter-step-cached masked-diffusion graphs, plus
+autoregressive prefill, decoding, layer profiling, and speculative decoding.
+Use `--device` with `diffuse-ar` as well; speculative decoding also accepts a
+separate `--draft-device`. The full model must fit the selected device's buffer
+type. The GGML scheduler keeps a CPU backend available for unsupported graph
+operations and reports any such placement.
+
 **Note**: diffuse-cpp operates on token IDs, not raw text. Use the HuggingFace transformers library to tokenize your prompts:
 
 ```python
@@ -301,7 +335,8 @@ Current limitations:
 - No integrated tokenizer (use transformers)
 - Default 256 generated tokens per call (configurable via -n flag)
 - Single-model inference only (no batching)
-- CPU-only (GPU support via GGML is possible but not prioritized)
+- GPU offload is experimental and currently requires the full model to fit the
+  selected device's buffer type
 
 ## Contributing
 

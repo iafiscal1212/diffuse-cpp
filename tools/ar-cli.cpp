@@ -18,6 +18,8 @@ static void print_usage(const char * prog) {
     fprintf(stderr, "  -p TEXT      Prompt text (requires external tokenization)\n");
     fprintf(stderr, "  -n INT       Max tokens to generate (default: 256)\n");
     fprintf(stderr, "  -t INT       Threads (default: 4)\n");
+    fprintf(stderr, "  --device NAME       Exact GGML device name (default: CPU)\n");
+    fprintf(stderr, "  --list-devices      List available compute devices and exit\n");
     fprintf(stderr, "  --temp F     Temperature (default: 0 = greedy)\n");
     fprintf(stderr, "  --top-p F    Nucleus sampling threshold (default: 0.9)\n");
     fprintf(stderr, "  --top-k INT  Top-K sampling (default: 40, 0 = disabled)\n");
@@ -28,6 +30,7 @@ static void print_usage(const char * prog) {
     fprintf(stderr, "  --bind-cores  Bind threads to CPU cores (reduces jitter)\n");
     fprintf(stderr, "\nSpeculative decoding:\n");
     fprintf(stderr, "  --draft PATH  Draft model GGUF (enables speculative decoding)\n");
+    fprintf(stderr, "  --draft-device NAME Device for draft model (default: --device)\n");
     fprintf(stderr, "  --spec-k INT  Speculative lookahead (default: 4)\n");
     fprintf(stderr, "  --draft-threads INT  Threads for draft model (default: 4)\n");
     fprintf(stderr, "\nOptimizations:\n");
@@ -52,6 +55,8 @@ static std::vector<int32_t> parse_tokens(const char * str) {
 int main(int argc, char ** argv) {
     std::string model_path;
     std::string draft_path;
+    std::string device_name;
+    std::string draft_device_name;
     std::string prompt;
     std::vector<int32_t> input_tokens;
     int max_tokens = 256;
@@ -67,10 +72,17 @@ int main(int argc, char ** argv) {
     int repeat_last_n = 64;
     uint32_t seed = 42;
     bool bind_cores = false;
+    bool list_devices = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) {
             model_path = argv[++i];
+        } else if (strcmp(argv[i], "--device") == 0 && i + 1 < argc) {
+            device_name = argv[++i];
+        } else if (strcmp(argv[i], "--draft-device") == 0 && i + 1 < argc) {
+            draft_device_name = argv[++i];
+        } else if (strcmp(argv[i], "--list-devices") == 0) {
+            list_devices = true;
         } else if (strcmp(argv[i], "--draft") == 0 && i + 1 < argc) {
             draft_path = argv[++i];
         } else if (strcmp(argv[i], "-p") == 0 && i + 1 < argc) {
@@ -113,6 +125,17 @@ int main(int argc, char ** argv) {
         }
     }
 
+    if (list_devices) {
+        for (const auto & device : diffuse_available_devices()) {
+            fprintf(stdout, "%s\t%s\t%s\t%zu/%zu MiB free\n",
+                    device.name.c_str(), diffuse_device_type_name(device.type),
+                    device.description.c_str(),
+                    device.memory_free / (1024 * 1024),
+                    device.memory_total / (1024 * 1024));
+        }
+        return 0;
+    }
+
     if (model_path.empty()) {
         fprintf(stderr, "Error: model path required (-m)\n");
         print_usage(argv[0]);
@@ -120,6 +143,10 @@ int main(int argc, char ** argv) {
     }
     if (input_tokens.empty() && prompt.empty()) {
         fprintf(stderr, "Error: prompt (-p) or tokens (--tokens) required\n");
+        return 1;
+    }
+    if (max_tokens <= 0 || n_threads <= 0 || draft_threads <= 0 || spec_k <= 0) {
+        fprintf(stderr, "Error: token, thread, and speculative counts must be positive\n");
         return 1;
     }
 
@@ -151,14 +178,19 @@ int main(int argc, char ** argv) {
     if (!draft_path.empty()) {
         fprintf(stderr, "=== SPECULATIVE DECODING MODE ===\n");
         fprintf(stderr, "Loading target model: %s\n", model_path.c_str());
-        diffuse_model * target_model = diffuse_model_load(model_path, n_threads);
+        diffuse_model * target_model = device_name.empty()
+            ? diffuse_model_load(model_path, n_threads)
+            : diffuse_model_load(model_path, n_threads, device_name);
         if (!target_model) {
             fprintf(stderr, "Failed to load target model\n");
             return 1;
         }
 
         fprintf(stderr, "Loading draft model: %s\n", draft_path.c_str());
-        diffuse_model * draft_model = diffuse_model_load(draft_path, draft_threads);
+        if (draft_device_name.empty()) draft_device_name = device_name;
+        diffuse_model * draft_model = draft_device_name.empty()
+            ? diffuse_model_load(draft_path, draft_threads)
+            : diffuse_model_load(draft_path, draft_threads, draft_device_name);
         if (!draft_model) {
             fprintf(stderr, "Failed to load draft model\n");
             diffuse_model_free(target_model);
@@ -178,6 +210,14 @@ int main(int argc, char ** argv) {
 
         diffuse_context * target_ctx = diffuse_context_new(target_model, n_ctx, n_threads);
         diffuse_context * draft_ctx  = diffuse_context_new(draft_model, n_ctx, draft_threads);
+        if (!target_ctx || !draft_ctx) {
+            fprintf(stderr, "Failed to initialize inference context\n");
+            diffuse_context_free(target_ctx);
+            diffuse_context_free(draft_ctx);
+            diffuse_model_free(target_model);
+            diffuse_model_free(draft_model);
+            return 1;
+        }
 
         ar_spec_params sparams;
         sparams.K = spec_k;
@@ -188,7 +228,7 @@ int main(int argc, char ** argv) {
 
         auto result = ar_speculative_generate(
             target_ctx, draft_ctx, input_tokens, max_tokens, sparams,
-            [](int32_t token, int pos) -> bool {
+            [](int32_t, int pos) -> bool {
                 fprintf(stderr, "\r  generating... %d tokens", pos);
                 return true;
             },
@@ -218,18 +258,24 @@ int main(int argc, char ** argv) {
 
     // ── Standard AR decoding path ───────────────────────────────
     fprintf(stderr, "Loading model...\n");
-    diffuse_model * model = diffuse_model_load(model_path, n_threads);
+    diffuse_model * model = device_name.empty()
+        ? diffuse_model_load(model_path, n_threads)
+        : diffuse_model_load(model_path, n_threads, device_name);
     if (!model) {
         fprintf(stderr, "Failed to load model\n");
         return 1;
     }
 
-    const auto & hp = diffuse_model_hparams(model);
     int n_ctx = (int)input_tokens.size() + max_tokens;
     fprintf(stderr, "Prompt: %d tokens, max_generate: %d, ctx: %d\n",
             (int)input_tokens.size(), max_tokens, n_ctx);
 
     diffuse_context * ctx = diffuse_context_new(model, n_ctx, n_threads);
+    if (!ctx) {
+        fprintf(stderr, "Failed to initialize inference context\n");
+        diffuse_model_free(model);
+        return 1;
+    }
 
     // Setup AR sampler params
     ar_sampler_params sparams;
@@ -247,7 +293,7 @@ int main(int argc, char ** argv) {
             temperature <= 0.0f ? "yes" : "no", temperature, top_p, top_k);
 
     auto result = ar_generate(ctx, input_tokens, max_tokens, sparams,
-        [](int32_t token, int pos) -> bool {
+        [](int32_t, int pos) -> bool {
             fprintf(stderr, "\r  generating... %d tokens", pos);
             return true;
         });

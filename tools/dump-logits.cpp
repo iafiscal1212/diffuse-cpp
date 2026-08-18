@@ -2,10 +2,12 @@
 // Used for cross-validation against PyTorch.
 //
 // Usage: dump-logits -m model.gguf --tokens 1,2,3,4 -o logits.bin -t 4
+//                    [--device Vulkan0]
 // Output: binary file with float32 logits [n_tokens × n_vocab]
 
 #include "diffuse.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -26,6 +28,7 @@ static std::vector<int32_t> parse_tokens(const char * str) {
 
 int main(int argc, char ** argv) {
     std::string model_path;
+    std::string device_name;
     std::string output_path = "logits.bin";
     std::vector<int32_t> tokens;
     int n_threads = 4;
@@ -33,6 +36,8 @@ int main(int argc, char ** argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) {
             model_path = argv[++i];
+        } else if (strcmp(argv[i], "--device") == 0 && i + 1 < argc) {
+            device_name = argv[++i];
         } else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
             output_path = argv[++i];
         } else if (strcmp(argv[i], "--tokens") == 0 && i + 1 < argc) {
@@ -43,12 +48,15 @@ int main(int argc, char ** argv) {
     }
 
     if (model_path.empty() || tokens.empty()) {
-        fprintf(stderr, "Usage: dump-logits -m MODEL.gguf --tokens 1,2,3 [-o logits.bin] [-t threads]\n");
+        fprintf(stderr, "Usage: dump-logits -m MODEL.gguf --tokens 1,2,3 "
+                        "[-o logits.bin] [-t threads] [--device NAME]\n");
         return 1;
     }
 
     fprintf(stderr, "Loading model: %s\n", model_path.c_str());
-    diffuse_model * model = diffuse_model_load(model_path, n_threads);
+    diffuse_model * model = device_name.empty()
+        ? diffuse_model_load(model_path, n_threads)
+        : diffuse_model_load(model_path, n_threads, device_name);
     if (!model) return 1;
 
     const auto & hp = diffuse_model_hparams(model);

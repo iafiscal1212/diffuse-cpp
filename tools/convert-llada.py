@@ -21,8 +21,7 @@ import numpy as np
 try:
     import torch
 except ImportError:
-    print("ERROR: torch not installed. Run: pip install torch", file=sys.stderr)
-    sys.exit(1)
+    torch = None
 
 try:
     from safetensors import safe_open
@@ -211,7 +210,8 @@ def convert(args):
         shard_name = os.path.basename(shard_path)
         print(f"\n── {shard_name} ──")
 
-        with safe_open(shard_path, framework="pt") as f:
+        framework = "pt" if torch is not None else "np"
+        with safe_open(shard_path, framework=framework) as f:
             for name in sorted(f.keys()):
                 gguf_name = map_tensor_name(name)
                 if gguf_name is None:
@@ -219,12 +219,19 @@ def convert(args):
                     n_skipped += 1
                     continue
 
-                pt_tensor = f.get_tensor(name)
-                orig_dtype_str = str(pt_tensor.dtype).replace("torch.", "")
-                orig_shape = tuple(pt_tensor.shape)
+                source_tensor = f.get_tensor(name)
+                orig_dtype_str = str(source_tensor.dtype).replace("torch.", "")
+                orig_shape = tuple(source_tensor.shape)
 
-                # Convert to float32 numpy (handles bf16 transparently)
-                tensor = pt_tensor.float().numpy()
+                # PyTorch handles BF16 conversion; NumPy keeps the lightweight
+                # F32/F16 conversion and test path free of a PyTorch dependency.
+                if torch is not None:
+                    tensor = source_tensor.float().numpy()
+                else:
+                    if source_tensor.dtype.kind == "V":
+                        raise RuntimeError(
+                            "BF16 conversion requires torch; install torch and retry")
+                    tensor = source_tensor.astype(np.float32)
 
                 # Convert to output type
                 if args.type == "f32":

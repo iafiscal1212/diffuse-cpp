@@ -72,7 +72,8 @@ struct diffuse_step_cache {
     // embeddings changed since the last step OR that changed recently
     // (within extra_active_steps).
     //
-    // Specifically: {still masked} ∪ {changed since last step}
+    // Specifically: {still masked} ∪ {logit sources for masked positions}
+    //             ∪ {changed since last step}
     //             ∪ {changed within last extra_active_steps steps}
     // Cached positions: all others (prompt + stably unmasked)
 
@@ -82,6 +83,7 @@ struct diffuse_step_cache {
             int n_total,
             int current_step,
             int extra_active_steps,
+            bool shift_logits,
             // outputs:
             std::vector<int> & cached_positions,   // original indices, sorted
             std::vector<int> & active_positions,    // original indices, sorted
@@ -92,7 +94,10 @@ struct diffuse_step_cache {
 
         for (int i = 0; i < n_total; i++) {
             bool token_changed = (seq[i] != prev_seq[i]);
-            bool needs_logits  = is_masked[i];
+            // Dream shifts logits right by one: row i predicts position i+1.
+            // Keep those source rows active as masked positions become sparse.
+            bool needs_logits = is_masked[i] ||
+                    (shift_logits && i + 1 < n_total && is_masked[i + 1]);
 
             // Track when this position last changed
             if (token_changed) {

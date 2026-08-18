@@ -30,30 +30,36 @@ static int tokens_to_unmask(int step, int total_steps, int total_masked,
     return std::min(n, total_masked);
 }
 
-// ── Compute entropy of logit distribution ─────────────────────
-static float compute_entropy(const float * logits, int n_vocab) {
-    // Find max for numerical stability
-    float max_val = logits[0];
+// ── Compute normalized logit statistics ───────────────────
+diffuse_logit_stats diffuse_compute_logit_stats(
+        const float * logits, int n_vocab) {
+    int top_token = 0;
+    float top_logit = logits[0];
+    float second_logit = -INFINITY;
     for (int v = 1; v < n_vocab; v++) {
-        if (logits[v] > max_val) max_val = logits[v];
-    }
-
-    // Softmax + entropy in one pass
-    float sum_exp = 0.0f;
-    for (int v = 0; v < n_vocab; v++) {
-        sum_exp += expf(logits[v] - max_val);
-    }
-    float log_sum = logf(sum_exp);
-
-    float entropy = 0.0f;
-    for (int v = 0; v < n_vocab; v++) {
-        float log_p = (logits[v] - max_val) - log_sum;
-        float p = expf(log_p);
-        if (p > 1e-10f) {
-            entropy -= p * log_p;
+        if (logits[v] > top_logit) {
+            second_logit = top_logit;
+            top_logit = logits[v];
+            top_token = v;
+        } else if (logits[v] > second_logit) {
+            second_logit = logits[v];
         }
     }
-    return entropy;
+
+    float sum_exp = 0.0f;
+    float weighted_delta = 0.0f;
+    for (int v = 0; v < n_vocab; v++) {
+        const float delta = logits[v] - top_logit;
+        const float weight = expf(delta);
+        sum_exp += weight;
+        weighted_delta += weight * delta;
+    }
+
+    const float top_probability = 1.0f / sum_exp;
+    const float second_probability = expf(second_logit - top_logit) / sum_exp;
+    const float entropy = logf(sum_exp) - weighted_delta / sum_exp;
+    return {top_token, top_probability,
+            top_probability - second_probability, entropy};
 }
 
 // ── Iterative unmasking sampler with inter-step caching ─────────
@@ -157,7 +163,7 @@ std::vector<int32_t> diffuse_sample(
         } else {
             // ── Steps 1+: cached forward, only active positions ──
             cache.compute_active_set(seq.data(), is_masked, total_len,
-                                     step, cache_keep_active,
+                                     step, cache_keep_active, shift_logits,
                                      cached_positions, active_positions,
                                      active_to_orig);
             n_active = (int)active_positions.size();
@@ -234,25 +240,14 @@ std::vector<int32_t> diffuse_sample(
             // Dream: shifted logits (position i uses logits from position max(i-1, 0))
             int logit_pos = shift_logits ? std::max(i - 1, 0) : i;
             const float * logit_row = logit_source + (size_t)logit_pos * n_vocab;
-            float ent = compute_entropy(logit_row, n_vocab);
 
             if (params.temperature <= 0.0f) {
-                // Find top-1 (and top-2 for TOPK_MARGIN)
-                int best = 0;
-                float best_val = logit_row[0];
-                float second_val = -1e30f;
-                for (int v = 1; v < n_vocab; v++) {
-                    if (logit_row[v] > best_val) {
-                        second_val = best_val;
-                        best_val = logit_row[v];
-                        best = v;
-                    } else if (logit_row[v] > second_val) {
-                        second_val = logit_row[v];
-                    }
-                }
-                float conf = (params.remasking == diffuse_remasking::TOPK_MARGIN)
-                           ? (best_val - second_val) : best_val;
-                candidates.push_back({i, best, conf, ent});
+                const auto stats = diffuse_compute_logit_stats(logit_row, n_vocab);
+                const float confidence =
+                        params.remasking == diffuse_remasking::TOPK_MARGIN
+                        ? stats.probability_margin : stats.top_probability;
+                candidates.push_back(
+                        {i, stats.top_token, confidence, stats.entropy});
             } else {
                 float max_logit = *std::max_element(logit_row, logit_row + n_vocab);
                 std::vector<float> probs(n_vocab);
@@ -265,7 +260,28 @@ std::vector<int32_t> diffuse_sample(
 
                 std::discrete_distribution<int> dist(probs.begin(), probs.end());
                 int sampled = dist(rng);
-                candidates.push_back({i, sampled, probs[sampled], ent});
+                float entropy = 0.0f;
+                for (float probability : probs) {
+                    if (probability > 1e-10f) {
+                        entropy -= probability * logf(probability);
+                    }
+                }
+
+                float confidence = probs[sampled];
+                if (params.remasking == diffuse_remasking::TOPK_MARGIN) {
+                    float top_probability = 0.0f;
+                    float second_probability = 0.0f;
+                    for (float probability : probs) {
+                        if (probability > top_probability) {
+                            second_probability = top_probability;
+                            top_probability = probability;
+                        } else if (probability > second_probability) {
+                            second_probability = probability;
+                        }
+                    }
+                    confidence = top_probability - second_probability;
+                }
+                candidates.push_back({i, sampled, confidence, entropy});
             }
         }
         auto t3 = clk::now();
@@ -292,16 +308,16 @@ std::vector<int32_t> diffuse_sample(
             n_unmask = std::min(n_unmask, (int)candidates.size());
         } else if (params.remasking == diffuse_remasking::LOW_CONFIDENCE ||
                    params.remasking == diffuse_remasking::MASKGIT_PLUS) {
-            // Both sort by highest confidence (top-1 logit value)
+            // Both sort by highest normalized top-1 confidence.
             std::sort(candidates.begin(), candidates.end(),
                       [](const candidate & a, const candidate & b) {
                           return a.confidence > b.confidence;
                       });
         } else if (params.remasking == diffuse_remasking::TOPK_MARGIN) {
-            // Sort by margin between top-1 and top-2 logits (highest margin first)
+            // Sort by top-1/top-2 probability margin (highest first).
             std::sort(candidates.begin(), candidates.end(),
                       [](const candidate & a, const candidate & b) {
-                          return a.confidence > b.confidence;  // margin stored in confidence field
+                          return a.confidence > b.confidence;
                       });
         } else {
             std::shuffle(candidates.begin(), candidates.end(), rng);
