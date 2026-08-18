@@ -144,7 +144,6 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
-    const auto & hp = diffuse_model_hparams(model);
     int n_ctx = (int)input_tokens.size() + n_generate;
     diffuse_context * ctx = diffuse_context_new(model, n_ctx, n_threads);
     if (!ctx) {
@@ -169,7 +168,7 @@ int main(int argc, char ** argv) {
     fprintf(stderr, "Generating %d tokens with %d diffusion steps...\n", n_generate, n_steps);
 
     auto result = diffuse_generate(ctx, input_tokens, n_generate, sparams,
-        [](int step, int total, const std::vector<int32_t> & tokens) {
+        [](int step, int total, const std::vector<int32_t> &) {
             fprintf(stderr, "\r  step %d/%d", step, total);
         });
 

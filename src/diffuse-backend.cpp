@@ -1,6 +1,4 @@
-#include "diffuse.h"
-
-#include "ggml-backend.h"
+#include "diffuse-common.h"
 
 static diffuse_device_type to_diffuse_device_type(enum ggml_backend_dev_type type) {
     switch (type) {
@@ -42,4 +40,43 @@ std::vector<diffuse_device_info> diffuse_available_devices() {
     }
 
     return devices;
+}
+
+bool diffuse_backend_sched_prepare(
+        diffuse_context * ctx,
+        struct ggml_cgraph * graph,
+        const char * graph_name,
+        bool & placement_logged) {
+    ggml_backend_sched_reset(ctx->sched);
+    if (!ggml_backend_sched_alloc_graph(ctx->sched, graph)) {
+        DIFFUSE_LOG("failed to allocate scheduled %s graph", graph_name);
+        return false;
+    }
+
+    int device_nodes = 0;
+    int cpu_nodes = 0;
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+        ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(
+            ctx->sched, ggml_graph_node(graph, i));
+        if (backend == ctx->model->backend) ++device_nodes;
+        if (backend == ctx->model->cpu_backend) ++cpu_nodes;
+    }
+    if (!placement_logged) {
+        DIFFUSE_LOG("  %s graph placement: %s=%d nodes, CPU=%d nodes",
+                    graph_name, ctx->model->device_name.c_str(), device_nodes, cpu_nodes);
+        placement_logged = true;
+    }
+    if (device_nodes == 0) {
+        DIFFUSE_LOG("scheduled %s graph did not place any operations on %s",
+                    graph_name, ctx->model->device_name.c_str());
+        return false;
+    }
+
+    return true;
+}
+
+bool diffuse_backend_sched_compute(
+        diffuse_context * ctx,
+        struct ggml_cgraph * graph) {
+    return ggml_backend_sched_graph_compute(ctx->sched, graph) == GGML_STATUS_SUCCESS;
 }

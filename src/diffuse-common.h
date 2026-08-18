@@ -80,5 +80,17 @@ struct diffuse_context {
     ggml_backend_buffer_t buf     = nullptr;
     ggml_backend_sched_t  sched   = nullptr;
     struct ggml_context  * ctx    = nullptr;     // compute context
-    bool placement_logged = false;
+    bool full_placement_logged   = false;
+    bool cached_placement_logged = false;
+    bool ar_placement_logged     = false;
 };
+
+bool diffuse_backend_sched_prepare(
+    diffuse_context * ctx,
+    struct ggml_cgraph * graph,
+    const char * graph_name,
+    bool & placement_logged);
+
+bool diffuse_backend_sched_compute(
+    diffuse_context * ctx,
+    struct ggml_cgraph * graph);

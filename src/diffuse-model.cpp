@@ -3,25 +3,6 @@
 #include <algorithm>
 #include <fstream>
 
-// ── GGUF metadata key helpers ──────────────────────────────────
-static int64_t find_key(const struct gguf_context * gctx, const char * key) {
-    int64_t id = gguf_find_key(gctx, key);
-    if (id < 0) {
-        DIFFUSE_DIE("missing GGUF metadata key: %s", key);
-    }
-    return id;
-}
-
-static uint32_t get_u32(const struct gguf_context * gctx, const char * key) {
-    return gguf_get_val_u32(gctx, find_key(gctx, key));
-}
-
-static float get_f32(const struct gguf_context * gctx, const char * key, float def) {
-    int64_t id = gguf_find_key(gctx, key);
-    if (id < 0) return def;
-    return gguf_get_val_f32(gctx, id);
-}
-
 // ── Multi-arch key resolution ────────────────────────────────────
 // Try diffuse.*, then qwen2.*, then llama.* prefixes.
 // This allows loading GGUF files produced by llama.cpp's converter.
@@ -249,6 +230,7 @@ diffuse_model * diffuse_model_load_impl(const std::string & path, int n_threads,
             DIFFUSE_DIE("failed to allocate model weights on %s",
                         ggml_backend_dev_name(selected_device));
         }
+        ggml_backend_buffer_set_usage(model->buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         if (!load_backend_weights(path, meta_ctx, gctx)) {
             DIFFUSE_DIE("failed to load model weights onto %s",
                         ggml_backend_dev_name(selected_device));

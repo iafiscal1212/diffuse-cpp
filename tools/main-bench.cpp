@@ -110,11 +110,6 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "Error: -m MODEL required\n");
         return 1;
     }
-    if (!device_name.empty() && use_cache) {
-        fprintf(stderr, "Device offload does not yet support the inter-step cache; disabling it\n");
-        use_cache = false;
-    }
-
     // If no tokens given, use dummy prompt
     if (input_tokens.empty()) {
         input_tokens.resize(prompt_len, 1);

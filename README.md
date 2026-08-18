@@ -146,11 +146,10 @@ operations. The CLI reports model allocation and per-backend graph node counts
 so an offload cannot silently become CPU-only execution. Integrated GPUs are
 valid devices and are reported separately as `IGPU`.
 
-GPU offload currently supports the masked-diffusion forward path. The
-inter-step KV cache is disabled for offloaded generation, autoregressive
-execution is not yet supported, and the full model must fit the selected
-device's buffer type. The GGML scheduler keeps a CPU backend available for
-unsupported graph operations and reports any such placement.
+GPU offload supports full and inter-step-cached masked-diffusion graphs.
+Autoregressive execution is not yet supported, and the full model must fit the
+selected device's buffer type. The GGML scheduler keeps a CPU backend available
+for unsupported graph operations and reports any such placement.
 
 **Note**: diffuse-cpp operates on token IDs, not raw text. Use the HuggingFace transformers library to tokenize your prompts:
 
@@ -334,8 +333,9 @@ Current limitations:
 - No integrated tokenizer (use transformers)
 - Default 256 generated tokens per call (configurable via -n flag)
 - Single-model inference only (no batching)
-- GPU offload is experimental and does not yet support the inter-step cache or
-  autoregressive execution
+- GPU offload is experimental, does not yet support autoregressive execution,
+  and currently requires the full model to fit the selected device's buffer
+  type
 
 ## Contributing
 
