@@ -11,6 +11,72 @@ static struct ggml_tensor * ensure_f32(struct ggml_context * ctx, struct ggml_te
     return t;
 }
 
+static size_t ar_max_graph_nodes(const diffuse_model * model) {
+    return (size_t)model->hparams.n_layer * 4096
+         + (size_t)model->hparams.n_layer * 8 + 256;
+}
+
+static bool ar_set_scheduled_inputs(
+        struct ggml_cgraph * graph,
+        const int32_t * tokens,
+        int n_new,
+        int n_past,
+        const ar_kv_cache * cache) {
+    struct ggml_tensor * inp_tokens = ggml_graph_get_tensor(graph, "inp_tokens");
+    struct ggml_tensor * inp_pos = ggml_graph_get_tensor(graph, "inp_pos");
+    struct ggml_tensor * attn_mask = ggml_graph_get_tensor(graph, "attn_mask");
+    if (inp_tokens == nullptr || inp_pos == nullptr || attn_mask == nullptr) {
+        DIFFUSE_LOG("scheduled autoregressive graph inputs not found");
+        return false;
+    }
+
+    ggml_backend_tensor_set(inp_tokens, tokens, 0, n_new * sizeof(int32_t));
+
+    std::vector<int32_t> positions(n_new);
+    for (int i = 0; i < n_new; ++i) positions[i] = n_past + i;
+    ggml_backend_tensor_set(inp_pos, positions.data(), 0,
+                            positions.size() * sizeof(int32_t));
+
+    const int n_kv = n_past + n_new;
+    const ggml_fp16_t zero_f16 = ggml_fp32_to_fp16(0.0f);
+    const ggml_fp16_t ninf_f16 = ggml_fp32_to_fp16(-INFINITY);
+    const int sliding_window = cache->sliding_window;
+    std::vector<ggml_fp16_t> mask((size_t)n_kv * n_new);
+    for (int q = 0; q < n_new; ++q) {
+        const int q_abs = n_past + q;
+        for (int k = 0; k < n_kv; ++k) {
+            bool visible = k <= q_abs;
+            if (sliding_window > 0 && q_abs - k >= sliding_window) {
+                visible = false;
+            }
+            mask[(size_t)q * n_kv + k] = visible ? zero_f16 : ninf_f16;
+        }
+    }
+    ggml_backend_tensor_set(attn_mask, mask.data(), 0,
+                            mask.size() * sizeof(ggml_fp16_t));
+
+    if (n_past == 0) return true;
+
+    const size_t cache_bytes = (size_t)n_past * cache->pos_stride() * sizeof(float);
+    char name_buf[32];
+    for (int il = 0; il < cache->n_layer; ++il) {
+        if ((size_t)il < cache->skip_layers.size() && cache->skip_layers[il]) continue;
+
+        snprintf(name_buf, sizeof(name_buf), "Kcache.%02d", il);
+        struct ggml_tensor * K_t = ggml_graph_get_tensor(graph, name_buf);
+        snprintf(name_buf, sizeof(name_buf), "Vcache.%02d", il);
+        struct ggml_tensor * V_t = ggml_graph_get_tensor(graph, name_buf);
+        if (K_t == nullptr || V_t == nullptr) {
+            DIFFUSE_LOG("scheduled autoregressive K/V inputs not found for layer %d", il);
+            return false;
+        }
+        ggml_backend_tensor_set(K_t, cache->k_data(il), 0, cache_bytes);
+        ggml_backend_tensor_set(V_t, cache->v_data(il), 0, cache_bytes);
+    }
+
+    return true;
+}
+
 // ── Build autoregressive forward graph ──────────────────────────
 //
 // Standard transformer with causal attention and KV cache.
@@ -48,13 +114,15 @@ static struct ggml_cgraph * ar_build_graph(
     struct ggml_tensor * inp_tokens = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_new);
     ggml_set_name(inp_tokens, "inp_tokens");
     ggml_set_input(inp_tokens);
-    memcpy(inp_tokens->data, tokens, n_new * sizeof(int32_t));
+    if (inp_tokens->data != nullptr) {
+        memcpy(inp_tokens->data, tokens, n_new * sizeof(int32_t));
+    }
 
     // ── Position indices for new tokens ──────────────────────────
     struct ggml_tensor * inp_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_new);
     ggml_set_name(inp_pos, "inp_pos");
     ggml_set_input(inp_pos);
-    {
+    if (inp_pos->data != nullptr) {
         int32_t * pos_data = (int32_t *)inp_pos->data;
         for (int i = 0; i < n_new; i++) {
             pos_data[i] = n_past + i;
@@ -68,7 +136,7 @@ static struct ggml_cgraph * ar_build_graph(
     struct ggml_tensor * attn_mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_kv, n_new);
     ggml_set_name(attn_mask, "attn_mask");
     ggml_set_input(attn_mask);
-    {
+    if (attn_mask->data != nullptr) {
         ggml_fp16_t * mask_data = (ggml_fp16_t *)attn_mask->data;
         const ggml_fp16_t zero_f16 = ggml_fp32_to_fp16(0.0f);
         const ggml_fp16_t ninf_f16 = ggml_fp32_to_fp16(-INFINITY);
@@ -135,16 +203,20 @@ static struct ggml_cgraph * ar_build_graph(
                               GGML_ROPE_TYPE_NEOX, 0, hp.rope_theta,
                               1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
 
-        // Mark K_new, V_new as outputs for cache extraction
+        // Materialize independent K,V outputs for cache extraction.
         {
             char name_buf[32];
+            struct ggml_tensor * K_cache = ggml_dup(ctx, K_new);
             snprintf(name_buf, sizeof(name_buf), "Kn.%02d", il);
-            ggml_set_name(K_new, name_buf);
-            ggml_set_output(K_new);
+            ggml_set_name(K_cache, name_buf);
+            ggml_set_output(K_cache);
+            ggml_build_forward_expand(gf, K_cache);
 
+            struct ggml_tensor * V_cache = ggml_dup(ctx, V_new);
             snprintf(name_buf, sizeof(name_buf), "Vn.%02d", il);
-            ggml_set_name(V_new, name_buf);
-            ggml_set_output(V_new);
+            ggml_set_name(V_cache, name_buf);
+            ggml_set_output(V_cache);
+            ggml_build_forward_expand(gf, V_cache);
         }
 
         // ── Build full K,V: concat cached + new ─────────────────
@@ -156,13 +228,22 @@ static struct ggml_cgraph * ar_build_graph(
             // Shape: [n_embd_head, n_head_kv, n_past]
             struct ggml_tensor * K_cached = ggml_new_tensor_3d(ctx, GGML_TYPE_F32,
                     n_embd_head, n_head_kv, n_past);
+            char name_buf[32];
+            snprintf(name_buf, sizeof(name_buf), "Kcache.%02d", il);
+            ggml_set_name(K_cached, name_buf);
             ggml_set_input(K_cached);
-            K_cached->data = (void *)cache->k_data(il);
+            if (K_cached->data != nullptr) {
+                K_cached->data = (void *)cache->k_data(il);
+            }
 
             struct ggml_tensor * V_cached = ggml_new_tensor_3d(ctx, GGML_TYPE_F32,
                     n_embd_head, n_head_kv, n_past);
+            snprintf(name_buf, sizeof(name_buf), "Vcache.%02d", il);
+            ggml_set_name(V_cached, name_buf);
             ggml_set_input(V_cached);
-            V_cached->data = (void *)cache->v_data(il);
+            if (V_cached->data != nullptr) {
+                V_cached->data = (void *)cache->v_data(il);
+            }
 
             K_full = ggml_concat(ctx, K_cached, K_new, 2);
             V_full = ggml_concat(ctx, V_cached, V_new, 2);
@@ -266,15 +347,9 @@ static bool ar_forward_impl(
         float * logits_out,
         bool profile = false) {
 
-    if (ctx->sched != nullptr) {
-        DIFFUSE_LOG("autoregressive execution is not yet supported with device offload");
-        return false;
-    }
-
     const auto & hp = ctx->model->hparams;
     const int n_past = cache->n_past;
     const int n_kv   = n_past + n_new;
-    const int n_head = (int)hp.n_head;
 
     // ── Compute buffer sizing ────────────────────────────────────
     // flash_attn_ext: no GQA expansion, no full attention matrix materialization
@@ -305,13 +380,21 @@ static bool ar_forward_impl(
     buf_size += 256ull * 1024 * 1024;
     buf_size = (size_t)(buf_size * 1.2);
 
-    // Use persistent compute buffer if available (avoids malloc/free each step)
-    cache->ensure_compute_buf(buf_size);
+    const bool scheduled = ctx->sched != nullptr;
+    if (!scheduled) {
+        // CPU execution reuses the compute allocation across decode steps.
+        cache->ensure_compute_buf(buf_size);
+    }
+
+    const size_t graph_nodes = ar_max_graph_nodes(ctx->model);
+    const size_t context_size = scheduled
+        ? ggml_tensor_overhead() * graph_nodes + ggml_graph_overhead_custom(graph_nodes, false)
+        : cache->compute_buf_size;
 
     struct ggml_init_params cparams = {
-        /*.mem_size   = */ cache->compute_buf_size,
-        /*.mem_buffer = */ cache->compute_buf,
-        /*.no_alloc   = */ false,
+        /*.mem_size   = */ context_size,
+        /*.mem_buffer = */ scheduled ? nullptr : cache->compute_buf,
+        /*.no_alloc   = */ scheduled,
     };
     struct ggml_context * ctx_compute = ggml_init(cparams);
     if (!ctx_compute) {
@@ -323,15 +406,23 @@ static bool ar_forward_impl(
     struct ggml_cgraph * gf = ar_build_graph(ctx, ctx_compute, tokens,
                                               n_new, n_past, cache, profile);
 
-    // Use persistent threadpool + work buffer for graph compute
-    struct ggml_cplan plan = ggml_graph_plan(gf, ctx->n_threads, cache->threadpool);
-
-    if (plan.work_size > 0) {
-        cache->ensure_work_buf(plan.work_size);
-        plan.work_data = cache->work_buf;
+    enum ggml_status status = GGML_STATUS_SUCCESS;
+    if (scheduled) {
+        if (!diffuse_backend_sched_prepare(ctx, gf, "autoregressive",
+                                           ctx->ar_placement_logged) ||
+            !ar_set_scheduled_inputs(gf, tokens, n_new, n_past, cache) ||
+            !diffuse_backend_sched_compute(ctx, gf)) {
+            status = GGML_STATUS_FAILED;
+        }
+    } else {
+        // Use the persistent CPU threadpool and work buffer.
+        struct ggml_cplan plan = ggml_graph_plan(gf, ctx->n_threads, cache->threadpool);
+        if (plan.work_size > 0) {
+            cache->ensure_work_buf(plan.work_size);
+            plan.work_data = cache->work_buf;
+        }
+        status = ggml_graph_compute(gf, &plan);
     }
-
-    enum ggml_status status = ggml_graph_compute(gf, &plan);
     if (status != GGML_STATUS_SUCCESS) {
         DIFFUSE_LOG("ar_forward: graph compute failed with status %d", (int)status);
         ggml_free(ctx_compute);
@@ -345,11 +436,23 @@ static bool ar_forward_impl(
         ggml_free(ctx_compute);
         return false;
     }
-    memcpy(logits_out, logits->data, (size_t)n_new * hp.n_vocab * sizeof(float));
+    const size_t logits_bytes = (size_t)n_new * hp.n_vocab * sizeof(float);
+    if (scheduled) {
+        ggml_backend_tensor_get(logits, logits_out, 0, logits_bytes);
+    } else {
+        memcpy(logits_out, logits->data, logits_bytes);
+    }
 
     // Extract K_new, V_new and append to cache
     {
         char name_buf[32];
+        const size_t kv_count = (size_t)n_new * cache->pos_stride();
+        std::vector<float> K_new;
+        std::vector<float> V_new;
+        if (scheduled) {
+            K_new.resize(kv_count);
+            V_new.resize(kv_count);
+        }
         for (int il = 0; il < (int)hp.n_layer; il++) {
             snprintf(name_buf, sizeof(name_buf), "Kn.%02d", il);
             struct ggml_tensor * K_t = ggml_graph_get_tensor(gf, name_buf);
@@ -357,8 +460,16 @@ static bool ar_forward_impl(
             struct ggml_tensor * V_t = ggml_graph_get_tensor(gf, name_buf);
 
             if (K_t && V_t) {
-                cache->append(il, (const float *)K_t->data,
-                                  (const float *)V_t->data, n_new);
+                if (scheduled) {
+                    ggml_backend_tensor_get(K_t, K_new.data(), 0,
+                                            kv_count * sizeof(float));
+                    ggml_backend_tensor_get(V_t, V_new.data(), 0,
+                                            kv_count * sizeof(float));
+                    cache->append(il, K_new.data(), V_new.data(), n_new);
+                } else {
+                    cache->append(il, (const float *)K_t->data,
+                                      (const float *)V_t->data, n_new);
+                }
             } else if (cache->skip_layers.empty() ||
                        (size_t)il >= cache->skip_layers.size() ||
                        !cache->skip_layers[il]) {
@@ -377,7 +488,14 @@ static bool ar_forward_impl(
         for (int il = 0; il < n_lay; il++) {
             snprintf(name_buf, sizeof(name_buf), "limp.%02d", il);
             struct ggml_tensor * imp_t = ggml_graph_get_tensor(gf, name_buf);
-            cache->layer_impact[il] = imp_t ? *(float *)imp_t->data : 0.0f;
+            if (imp_t == nullptr) {
+                cache->layer_impact[il] = 0.0f;
+            } else if (scheduled) {
+                ggml_backend_tensor_get(imp_t, &cache->layer_impact[il], 0,
+                                        sizeof(float));
+            } else {
+                cache->layer_impact[il] = *(float *)imp_t->data;
+            }
         }
     }
 

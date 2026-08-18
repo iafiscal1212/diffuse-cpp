@@ -172,6 +172,24 @@ def main():
                 print(f"FAIL: test-cache exited with code {result.returncode}")
                 sys.exit(1)
 
+            ar_binary = os.path.join(build_dir, "test-ar")
+            ar_command = [ar_binary, gguf_path, args.device]
+            if args.quantize:
+                # Quantized matmuls use backend-specific kernels and reduction
+                # orders. Keep the F32 gate strict while allowing the small
+                # cross-backend variance observed in Q4_K_M AR graphs. The AR
+                # test still requires exact greedy generated-token equality.
+                ar_command.append("0.003")
+            result = subprocess.run(
+                ar_command,
+                capture_output=True, text=True, env=env, timeout=30,
+            )
+            print("C++ test-ar output:")
+            print(result.stderr)
+            if result.returncode != 0:
+                print(f"FAIL: test-ar exited with code {result.returncode}")
+                sys.exit(1)
+
         if args.keep_gguf:
             output_path = os.path.abspath(args.keep_gguf)
             os.makedirs(os.path.dirname(output_path), exist_ok=True)
