@@ -31,6 +31,8 @@ def main():
     parser.add_argument("--gguf", "-g", required=True, help="GGUF model file")
     parser.add_argument("--cpp-bin", default="./build/diffuse-cli",
                         help="Path to diffuse-cli binary")
+    parser.add_argument("--device",
+                        help="Exact GGML device name (for example, Vulkan0 or MTL0)")
     parser.add_argument("-p", "--prompt", required=True, help="User prompt")
     parser.add_argument("-n", "--n-generate", type=int, default=256,
                         help="Tokens to generate (default: 256)")
@@ -120,6 +122,8 @@ def main():
         cmd.extend(["--cache-refresh", str(args.cache_refresh)])
     if args.cache_keep_active > 0:
         cmd.extend(["--cache-keep-active", str(args.cache_keep_active)])
+    if args.device:
+        cmd.extend(["--device", args.device])
 
     print(f"Running: {' '.join(cmd[:6])}...", file=sys.stderr)
 

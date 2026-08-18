@@ -83,7 +83,7 @@ def run_pytorch(model_dir, token_ids):
     return logits_np
 
 
-def run_cpp(gguf_path, cpp_bin, token_ids, n_threads=4):
+def run_cpp(gguf_path, cpp_bin, token_ids, n_threads=4, device=None):
     """Run dump-logits and return float32 logits [n_tokens, vocab_size]."""
     tokens_str = ",".join(map(str, token_ids))
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -95,6 +95,9 @@ def run_cpp(gguf_path, cpp_bin, token_ids, n_threads=4):
             "-o", output_path,
             "-t", str(n_threads),
         ]
+        if device:
+            command.extend(["--device", device])
+
         result = subprocess.run(command, capture_output=True, text=True)
         if result.returncode != 0:
             raise RuntimeError(
@@ -164,6 +167,8 @@ def main():
     parser.add_argument("--gguf", "-g", required=True, help="GGUF file path")
     parser.add_argument("--cpp-bin", default="./build/dump-logits",
                         help="Path to the dump-logits binary")
+    parser.add_argument("--device",
+                        help="Exact GGML device name (for example, Vulkan0 or MTL0)")
     parser.add_argument("--tokens", help="Comma-separated token IDs")
     parser.add_argument("--prompt", "-p", help="Text prompt (tokenized automatically)")
     parser.add_argument("--threads", "-t", type=int, default=4, help="C++ threads")
@@ -198,7 +203,8 @@ def main():
         print(f"  pos {i}: {list(zip(top5.tolist(), [f'{p:.3f}' for p in probs]))}")
 
     # Run C++
-    cpp_logits = run_cpp(args.gguf, args.cpp_bin, token_ids, args.threads)
+    cpp_logits = run_cpp(
+        args.gguf, args.cpp_bin, token_ids, args.threads, args.device)
 
     # Compare
     compare_logits(pytorch_logits, cpp_logits)

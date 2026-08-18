@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """End-to-end test: create tiny model, convert, load in C++, run forward pass."""
 
-import importlib.util
 import argparse
+import importlib.util
 import json
 import os
 import shutil
@@ -151,7 +151,8 @@ def main():
         dump_binary = os.path.join(build_dir, "dump-logits")
         dump_tokens = [1, 2, 3, 4]
         dumped_logits = validator.run_cpp(
-            gguf_path, dump_binary, dump_tokens, n_threads=4)
+            gguf_path, dump_binary, dump_tokens,
+            n_threads=4, device=args.device)
         if dumped_logits.shape != (len(dump_tokens), VOCAB):
             print(f"FAIL: unexpected dumped logit shape {dumped_logits.shape}")
             sys.exit(1)
